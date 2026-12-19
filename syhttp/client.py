@@ -50,6 +50,7 @@ class _ConnectionPool:
         self._semaphore = asyncio.Semaphore(max_connections)
         self._max_keepalive_connections = max_keepalive_connections
         self._keepalive_expiry = keepalive_expiry
+        self._closed = False
 
     async def acquire(
         self,
@@ -66,6 +67,9 @@ class _ConnectionPool:
             raise PoolTimeout("Timed out waiting for a pooled connection") from exc
 
         async with self._lock:
+            if self._closed:
+                self._semaphore.release()
+                raise RuntimeError("Connection pool is closed")
             queue = self._available[key]
             now = asyncio.get_running_loop().time()
             while queue:
@@ -99,23 +103,46 @@ class _ConnectionPool:
 
     async def release(self, conn: _Connection, *, reusable: bool) -> None:
         try:
-            if not reusable or conn.writer.is_closing():
+            if not reusable or conn.writer.is_closing() or self._closed:
                 conn.writer.close()
                 with contextlib.suppress(Exception):
                     await conn.writer.wait_closed()
                 return
 
+            close_connection = False
             async with self._lock:
-                queue = self._available[conn.key]
-                if len(queue) >= self._max_keepalive_connections:
+                if self._closed:
                     conn.writer.close()
-                    with contextlib.suppress(Exception):
-                        await conn.writer.wait_closed()
-                    return
-
-                queue.append((conn.reader, conn.writer, asyncio.get_running_loop().time()))
+                    close_connection = True
+                else:
+                    queue = self._available[conn.key]
+                    if len(queue) >= self._max_keepalive_connections:
+                        conn.writer.close()
+                        close_connection = True
+                    else:
+                        queue.append(
+                            (conn.reader, conn.writer, asyncio.get_running_loop().time())
+                        )
+            if close_connection:
+                with contextlib.suppress(Exception):
+                    await conn.writer.wait_closed()
         finally:
             self._semaphore.release()
+
+    async def close(self) -> None:
+        async with self._lock:
+            self._closed = True
+            connections = [
+                writer
+                for queue in self._available.values()
+                for _, writer, _ in queue
+            ]
+            self._available.clear()
+
+        for writer in connections:
+            writer.close()
+            with contextlib.suppress(Exception):
+                await writer.wait_closed()
 
 
 _CONNECTION_POOL = _ConnectionPool()
@@ -185,12 +212,24 @@ async def _read_chunked_body(
             raise RemoteProtocolError(f"Invalid chunk size: {size_line!r}") from exc
 
         if chunk_size == 0:
-            while b"\r\n\r\n" not in buffer and b"\n\n" not in buffer:
-                chunk = await _read_with_timeout(reader, 65536, read_timeout)
-                if not chunk:
-                    break
-                buffer.extend(chunk)
-            return bytes(body)
+            while True:
+                while b"\r\n" not in buffer and b"\n" not in buffer:
+                    chunk = await _read_with_timeout(reader, 65536, read_timeout)
+                    if not chunk:
+                        raise RemoteProtocolError("Unexpected EOF in chunked trailers")
+                    buffer.extend(chunk)
+
+                line_end = buffer.find(b"\r\n")
+                sep_len = 2
+                if line_end == -1:
+                    line_end = buffer.find(b"\n")
+                    sep_len = 1
+                trailer = bytes(buffer[:line_end]).strip()
+                del buffer[: line_end + sep_len]
+                if not trailer:
+                    return bytes(body)
+                if b":" not in trailer:
+                    raise RemoteProtocolError("Malformed chunk trailer")
 
         while len(buffer) < chunk_size + 2:
             chunk = await _read_with_timeout(reader, 65536, read_timeout)
@@ -232,8 +271,9 @@ async def _read_response(
     *,
     method: str,
     read_timeout: float,
+    initial: bytes = b"",
 ) -> tuple[Response, bool]:
-    buffer = bytearray()
+    buffer = bytearray(initial)
     while True:
         if b"\r\n\r\n" in buffer or b"\n\n" in buffer:
             break
@@ -248,6 +288,14 @@ async def _read_response(
     status_code, reason, headers = Response.parse_head(head)
     first_line = head.decode("iso-8859-1", errors="replace").replace("\r", "").split("\n", 1)[0]
     http_version = first_line.split(" ", 1)[0].upper()
+
+    if 100 <= status_code < 200 and status_code != 101:
+        return await _read_response(
+            reader,
+            method=method,
+            read_timeout=read_timeout,
+            initial=rest,
+        )
 
     has_body = _can_have_body(method, status_code)
     body_delimited_by_eof = False
@@ -280,7 +328,9 @@ async def _read_response(
                 chunks.append(chunk)
             body = b"".join(chunks)
 
-    reusable = _is_connection_reusable(headers, http_version, body_delimited_by_eof)
+    reusable = status_code != 101 and _is_connection_reusable(
+        headers, http_version, body_delimited_by_eof
+    )
     raw = head + b"\r\n\r\n" + body
     return Response.from_parts(status_code, reason, headers, body, raw=raw), reusable
 
@@ -292,8 +342,12 @@ async def send_once(
     write_timeout: float = 30.0,
     read_timeout: float = 30.0,
     pool_timeout: float = 5.0,
+    *,
+    pool: _ConnectionPool = _CONNECTION_POOL,
+    cookie_jar: CookieJar = _COOKIE_JAR,
+    cookie_jar_lock: asyncio.Lock = _COOKIE_JAR_LOCK,
 ) -> Response:
-    conn = await _CONNECTION_POOL.acquire(
+    conn = await pool.acquire(
         url,
         connect_timeout=connect_timeout,
         pool_timeout=pool_timeout,
@@ -303,8 +357,8 @@ async def send_once(
     response = None
 
     try:
-        async with _COOKIE_JAR_LOCK:
-            jar_cookies = _COOKIE_JAR.get(url)
+        async with cookie_jar_lock:
+            jar_cookies = cookie_jar.get(url)
 
         request_to_send.cookies = {**jar_cookies, **request_to_send.cookies}
         payload = request_to_send.to_bytes(url.host_header, url.path)
@@ -337,10 +391,10 @@ async def send_once(
         logger.error("Network error for %s: %s", request.url, exc)
         raise NetworkError(f"Network error while sending request to {request.url}: {exc}") from exc
     finally:
-        await _CONNECTION_POOL.release(conn, reusable=reusable)
+        await pool.release(conn, reusable=reusable)
 
-    async with _COOKIE_JAR_LOCK:
-        _COOKIE_JAR.update(url, response.headers)
+    async with cookie_jar_lock:
+        cookie_jar.update(url, response.headers)
 
     return response
 
@@ -353,6 +407,10 @@ async def send_with_redirects(
     write_timeout: float = 30.0,
     read_timeout: float = 30.0,
     pool_timeout: float = 5.0,
+    *,
+    pool: _ConnectionPool = _CONNECTION_POOL,
+    cookie_jar: CookieJar = _COOKIE_JAR,
+    cookie_jar_lock: asyncio.Lock = _COOKIE_JAR_LOCK,
 ) -> Response:
     current_request = request.copy()
     current_url = url
@@ -365,6 +423,9 @@ async def send_with_redirects(
             write_timeout=write_timeout,
             read_timeout=read_timeout,
             pool_timeout=pool_timeout,
+            pool=pool,
+            cookie_jar=cookie_jar,
+            cookie_jar_lock=cookie_jar_lock,
         )
 
         if response.status_code not in (301, 302, 303, 307, 308):
@@ -377,8 +438,16 @@ async def send_with_redirects(
             raise TooManyRedirects(f"Exceeded redirect limit ({max_redirects}) for {request.url}")
 
         redirected_url = urlparse.urljoin(current_url.origin + current_url.path, location)
+        next_url = URL(redirected_url)
         next_request = current_request.copy()
         next_request.url = redirected_url
+        if current_url.origin != next_url.origin:
+            for key in list(next_request.headers):
+                if key.lower() in {"authorization", "proxy-authorization", "cookie", "host"}:
+                    del next_request.headers[key]
+            next_request.cookies = {}
+            next_request.manual_cookie = False
+            next_request.manual_host = False
 
         if response.status_code == 303 and next_request.method != "HEAD":
             next_request.method = "GET"
@@ -397,7 +466,7 @@ async def send_with_redirects(
 
         logger.debug("Following redirect %s -> %s", current_url.origin + current_url.path, redirected_url)
         current_request = next_request
-        current_url = URL(redirected_url)
+        current_url = next_url
 
     raise TooManyRedirects(f"Exceeded redirect limit ({max_redirects}) for {request.url}")
 
@@ -411,6 +480,10 @@ async def send(
     read_timeout: float = 30.0,
     pool_timeout: float = 5.0,
     backoff_factor: float = 0.5,
+    *,
+    pool: _ConnectionPool = _CONNECTION_POOL,
+    cookie_jar: CookieJar = _COOKIE_JAR,
+    cookie_jar_lock: asyncio.Lock = _COOKIE_JAR_LOCK,
 ) -> Response:
     if retries < 1:
         raise ValueError("retries must be >= 1")
@@ -433,6 +506,9 @@ async def send(
                 write_timeout=write_timeout,
                 read_timeout=read_timeout,
                 pool_timeout=pool_timeout,
+                pool=pool,
+                cookie_jar=cookie_jar,
+                cookie_jar_lock=cookie_jar_lock,
             )
         except (ConnectTimeout, ReadTimeout, WriteTimeout, PoolTimeout, NetworkError, TLSHandshakeError) as error:
             last_error = error

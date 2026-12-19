@@ -57,6 +57,24 @@ async def main():
 asyncio.run(main())
 ```
 
+### Client sessions
+
+Use `Client` to isolate connection pools and cookies between sessions, set
+default headers and cookies, and close pooled connections when the session ends:
+
+```python
+async def main():
+    async with syhttp.Client(
+        headers={"User-Agent": "my-app/1.0"},
+        cookies={"theme": "dark"},
+    ) as client:
+        response = await client.get("https://httpbin.org/cookies")
+        print(response.json())
+```
+
+Client instances also provide `post`, `put`, `delete`, `patch`, and `head`
+methods. Module-level methods such as `syhttp.get` remain available.
+
 ### Cookies
 
 Pass cookies directly with the `cookies` argument:

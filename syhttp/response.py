@@ -145,8 +145,25 @@ class Response:
             if body_len < data_start + size:
                 raise RemoteProtocolError("Incomplete chunk payload")
             if size == 0:
-                return bytes(out)
+                pos = data_start
+                while True:
+                    crlf = body.find(b"\r\n", pos)
+                    lf = body.find(b"\n", pos)
+                    if crlf != -1 and (lf == -1 or crlf < lf):
+                        line_end = crlf
+                        separator_len = 2
+                    elif lf != -1:
+                        line_end = lf
+                        separator_len = 1
+                    else:
+                        raise RemoteProtocolError("Incomplete chunked response trailers")
 
+                    trailer = body[pos:line_end].strip()
+                    if not trailer:
+                        return bytes(out)
+                    if b":" not in trailer:
+                        raise RemoteProtocolError("Malformed chunk trailer")
+                    pos = line_end + separator_len
             chunk_end = data_start + size
             out.extend(body[data_start:chunk_end])
             pos = chunk_end
