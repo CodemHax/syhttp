@@ -185,12 +185,24 @@ async def _read_chunked_body(
             raise RemoteProtocolError(f"Invalid chunk size: {size_line!r}") from exc
 
         if chunk_size == 0:
-            while b"\r\n\r\n" not in buffer and b"\n\n" not in buffer:
-                chunk = await _read_with_timeout(reader, 65536, read_timeout)
-                if not chunk:
-                    break
-                buffer.extend(chunk)
-            return bytes(body)
+            while True:
+                while b"\r\n" not in buffer and b"\n" not in buffer:
+                    chunk = await _read_with_timeout(reader, 65536, read_timeout)
+                    if not chunk:
+                        raise RemoteProtocolError("Unexpected EOF in chunked trailers")
+                    buffer.extend(chunk)
+
+                line_end = buffer.find(b"\r\n")
+                sep_len = 2
+                if line_end == -1:
+                    line_end = buffer.find(b"\n")
+                    sep_len = 1
+                trailer = bytes(buffer[:line_end]).strip()
+                del buffer[: line_end + sep_len]
+                if not trailer:
+                    return bytes(body)
+                if b":" not in trailer:
+                    raise RemoteProtocolError("Malformed chunk trailer")
 
         while len(buffer) < chunk_size + 2:
             chunk = await _read_with_timeout(reader, 65536, read_timeout)
@@ -377,8 +389,16 @@ async def send_with_redirects(
             raise TooManyRedirects(f"Exceeded redirect limit ({max_redirects}) for {request.url}")
 
         redirected_url = urlparse.urljoin(current_url.origin + current_url.path, location)
+        next_url = URL(redirected_url)
         next_request = current_request.copy()
         next_request.url = redirected_url
+        if current_url.origin != next_url.origin:
+            for key in list(next_request.headers):
+                if key.lower() in {"authorization", "proxy-authorization", "cookie", "host"}:
+                    del next_request.headers[key]
+            next_request.cookies = {}
+            next_request.manual_cookie = False
+            next_request.manual_host = False
 
         if response.status_code == 303 and next_request.method != "HEAD":
             next_request.method = "GET"
@@ -397,7 +417,7 @@ async def send_with_redirects(
 
         logger.debug("Following redirect %s -> %s", current_url.origin + current_url.path, redirected_url)
         current_request = next_request
-        current_url = URL(redirected_url)
+        current_url = next_url
 
     raise TooManyRedirects(f"Exceeded redirect limit ({max_redirects}) for {request.url}")
 

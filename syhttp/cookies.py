@@ -1,4 +1,5 @@
 from typing import Dict, Optional
+from urllib.parse import urlsplit
 from .url import URL
 
 
@@ -9,6 +10,7 @@ class CookieJar:
     def get(self, url: URL) -> Dict[str, str]:
         result: Dict[str, str] = {}
         is_secure = url.scheme == "https"
+        request_path = urlsplit(url.path).path or "/"
 
         for domain, path_map in self.cookies.items():
             host_matches = url.host == domain or url.host.endswith("." + domain)
@@ -16,13 +18,15 @@ class CookieJar:
                 continue
 
             for cookie_path, jar in path_map.items():
-                path_matches = url.path == cookie_path or url.path.startswith(
+                path_matches = request_path == cookie_path or request_path.startswith(
                     cookie_path.rstrip("/") + "/"
                 )
                 if not path_matches:
                     continue
 
                 for name, meta in jar.items():
+                    if meta["host_only"] and url.host != domain:
+                        continue
                     if meta["secure"] and not is_secure:
                         continue
                     result[name] = meta["value"]
@@ -54,13 +58,23 @@ class CookieJar:
                 else:
                     attrs[attr.strip().lower()] = "true"
 
-            domain: Optional[str] = attrs.get("domain") or url.host
+            domain_attribute = attrs.get("domain")
+            domain: Optional[str] = domain_attribute or url.host
             domain = domain.lstrip(".").lower()
+            if not domain or (
+                domain_attribute
+                and url.host != domain
+                and not url.host.endswith("." + domain)
+            ):
+                continue
 
             cookie_path: str = attrs.get("path", "/")
+            if not cookie_path.startswith("/"):
+                cookie_path = "/"
             secure: bool = "secure" in attrs
 
             self.cookies.setdefault(domain, {}).setdefault(cookie_path, {})[name] = {
                 "value": value,
                 "secure": secure,
+                "host_only": domain_attribute is None,
             }
