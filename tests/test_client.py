@@ -1,7 +1,8 @@
 import asyncio
+import json
 import unittest
 
-from syhttp import get
+from syhttp import Client, get
 
 
 async def _read_request(reader):
@@ -105,3 +106,46 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.content, b"ok")
+
+    async def test_client_defaults_cookie_isolation_and_close(self):
+        requests = []
+
+        async def handler(reader, writer):
+            request = await _read_request(reader)
+            requests.append(request)
+            path = request.splitlines()[0].split()[1]
+            body = json.dumps({"path": path}).encode()
+            cookie_header = ""
+            if path == "/set":
+                cookie_header = "Set-Cookie: session=first; Path=/\r\n"
+            writer.write(
+                b"HTTP/1.1 200 OK\r\n"
+                b"Content-Type: application/json\r\n"
+                + f"Content-Length: {len(body)}\r\n".encode()
+                + cookie_header.encode()
+                + b"Connection: close\r\n\r\n"
+                + body
+            )
+            await writer.drain()
+            writer.close()
+
+        base_url = await self.start_server(handler)
+        async with Client(
+            headers={"X-Default": "yes", "X-Override": "default"},
+            cookies={"client": "first"},
+            retries=1,
+        ) as client:
+            await client.get(f"{base_url}/set", headers={"x-override": "per-request"})
+            await client.get(f"{base_url}/check")
+
+        second_client = Client(retries=1)
+        await second_client.get(f"{base_url}/check")
+        await second_client.close()
+
+        self.assertIn("X-Default: yes", requests[0])
+        self.assertIn("X-Override: per-request", requests[0])
+        self.assertIn("Cookie: client=first", requests[0])
+        self.assertIn("Cookie: session=first; client=first", requests[1])
+        self.assertNotIn("Cookie:", requests[2])
+        with self.assertRaises(RuntimeError):
+            await second_client.get(f"{base_url}/after-close")

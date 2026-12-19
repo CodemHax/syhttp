@@ -4,6 +4,7 @@ All notable changes to `syhttp` will be documented in this file.
 
 ## [Unreleased]
 ### Added
+- Added a configurable async `Client` with isolated connection pools and cookie jars.
 - Added pooled keep-alive connection management with configurable pool acquisition timeout.
 - Added strict connect/write/read timeout handling and structured retry backoff for idempotent methods.
 - Added automatic redirect handling safeguards with typed redirect errors.

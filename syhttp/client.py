@@ -109,15 +109,23 @@ class _ConnectionPool:
                     await conn.writer.wait_closed()
                 return
 
+            close_connection = False
             async with self._lock:
-                queue = self._available[conn.key]
-                if len(queue) >= self._max_keepalive_connections:
+                if self._closed:
                     conn.writer.close()
-                    with contextlib.suppress(Exception):
-                        await conn.writer.wait_closed()
-                    return
-
-                queue.append((conn.reader, conn.writer, asyncio.get_running_loop().time()))
+                    close_connection = True
+                else:
+                    queue = self._available[conn.key]
+                    if len(queue) >= self._max_keepalive_connections:
+                        conn.writer.close()
+                        close_connection = True
+                    else:
+                        queue.append(
+                            (conn.reader, conn.writer, asyncio.get_running_loop().time())
+                        )
+            if close_connection:
+                with contextlib.suppress(Exception):
+                    await conn.writer.wait_closed()
         finally:
             self._semaphore.release()
 
