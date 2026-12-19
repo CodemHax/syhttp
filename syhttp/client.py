@@ -244,8 +244,9 @@ async def _read_response(
     *,
     method: str,
     read_timeout: float,
+    initial: bytes = b"",
 ) -> tuple[Response, bool]:
-    buffer = bytearray()
+    buffer = bytearray(initial)
     while True:
         if b"\r\n\r\n" in buffer or b"\n\n" in buffer:
             break
@@ -260,6 +261,14 @@ async def _read_response(
     status_code, reason, headers = Response.parse_head(head)
     first_line = head.decode("iso-8859-1", errors="replace").replace("\r", "").split("\n", 1)[0]
     http_version = first_line.split(" ", 1)[0].upper()
+
+    if 100 <= status_code < 200 and status_code != 101:
+        return await _read_response(
+            reader,
+            method=method,
+            read_timeout=read_timeout,
+            initial=rest,
+        )
 
     has_body = _can_have_body(method, status_code)
     body_delimited_by_eof = False
@@ -292,7 +301,9 @@ async def _read_response(
                 chunks.append(chunk)
             body = b"".join(chunks)
 
-    reusable = _is_connection_reusable(headers, http_version, body_delimited_by_eof)
+    reusable = status_code != 101 and _is_connection_reusable(
+        headers, http_version, body_delimited_by_eof
+    )
     raw = head + b"\r\n\r\n" + body
     return Response.from_parts(status_code, reason, headers, body, raw=raw), reusable
 

@@ -34,14 +34,14 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
                 b"5\r\nhello\r\n0\r\n\r\n"
             )
             await writer.drain()
-            await asyncio.sleep(0.2)
+            await asyncio.sleep(0.5)
             writer.close()
 
         base_url = await self.start_server(handler)
 
         response = await asyncio.wait_for(
             get(base_url, retries=1, read_timeout=1),
-            timeout=0.1,
+            timeout=0.25,
         )
 
         self.assertEqual(response.content, b"hello")
@@ -87,3 +87,21 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("authorization:", headers)
         self.assertNotIn("cookie:", headers)
         self.assertNotIn("host: custom.invalid", headers)
+
+    async def test_skips_informational_response_before_final_response(self):
+        async def handler(reader, writer):
+            await _read_request(reader)
+            writer.write(
+                b"HTTP/1.1 100 Continue\r\n\r\n"
+                b"HTTP/1.1 200 OK\r\n"
+                b"Content-Length: 2\r\n"
+                b"Connection: close\r\n\r\n"
+                b"ok"
+            )
+            await writer.drain()
+            writer.close()
+
+        response = await get(await self.start_server(handler), retries=1)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.content, b"ok")

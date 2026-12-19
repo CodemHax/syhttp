@@ -28,5 +28,6 @@ class CookieJarTests(unittest.TestCase):
         )
 
         self.assertEqual(jar.get(URL("https://example.com/account/profile")), {"private": "1"})
+        self.assertEqual(jar.get(URL("https://example.com/account?tab=profile")), {"private": "1"})
         self.assertEqual(jar.get(URL("https://example.com/accounting")), {})
         self.assertEqual(jar.get(URL("http://example.com/account/profile")), {})
