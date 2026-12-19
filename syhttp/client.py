@@ -50,6 +50,7 @@ class _ConnectionPool:
         self._semaphore = asyncio.Semaphore(max_connections)
         self._max_keepalive_connections = max_keepalive_connections
         self._keepalive_expiry = keepalive_expiry
+        self._closed = False
 
     async def acquire(
         self,
@@ -66,6 +67,9 @@ class _ConnectionPool:
             raise PoolTimeout("Timed out waiting for a pooled connection") from exc
 
         async with self._lock:
+            if self._closed:
+                self._semaphore.release()
+                raise RuntimeError("Connection pool is closed")
             queue = self._available[key]
             now = asyncio.get_running_loop().time()
             while queue:
@@ -99,7 +103,7 @@ class _ConnectionPool:
 
     async def release(self, conn: _Connection, *, reusable: bool) -> None:
         try:
-            if not reusable or conn.writer.is_closing():
+            if not reusable or conn.writer.is_closing() or self._closed:
                 conn.writer.close()
                 with contextlib.suppress(Exception):
                     await conn.writer.wait_closed()
@@ -116,6 +120,21 @@ class _ConnectionPool:
                 queue.append((conn.reader, conn.writer, asyncio.get_running_loop().time()))
         finally:
             self._semaphore.release()
+
+    async def close(self) -> None:
+        async with self._lock:
+            self._closed = True
+            connections = [
+                writer
+                for queue in self._available.values()
+                for _, writer, _ in queue
+            ]
+            self._available.clear()
+
+        for writer in connections:
+            writer.close()
+            with contextlib.suppress(Exception):
+                await writer.wait_closed()
 
 
 _CONNECTION_POOL = _ConnectionPool()
@@ -315,8 +334,12 @@ async def send_once(
     write_timeout: float = 30.0,
     read_timeout: float = 30.0,
     pool_timeout: float = 5.0,
+    *,
+    pool: _ConnectionPool = _CONNECTION_POOL,
+    cookie_jar: CookieJar = _COOKIE_JAR,
+    cookie_jar_lock: asyncio.Lock = _COOKIE_JAR_LOCK,
 ) -> Response:
-    conn = await _CONNECTION_POOL.acquire(
+    conn = await pool.acquire(
         url,
         connect_timeout=connect_timeout,
         pool_timeout=pool_timeout,
@@ -326,8 +349,8 @@ async def send_once(
     response = None
 
     try:
-        async with _COOKIE_JAR_LOCK:
-            jar_cookies = _COOKIE_JAR.get(url)
+        async with cookie_jar_lock:
+            jar_cookies = cookie_jar.get(url)
 
         request_to_send.cookies = {**jar_cookies, **request_to_send.cookies}
         payload = request_to_send.to_bytes(url.host_header, url.path)
@@ -360,10 +383,10 @@ async def send_once(
         logger.error("Network error for %s: %s", request.url, exc)
         raise NetworkError(f"Network error while sending request to {request.url}: {exc}") from exc
     finally:
-        await _CONNECTION_POOL.release(conn, reusable=reusable)
+        await pool.release(conn, reusable=reusable)
 
-    async with _COOKIE_JAR_LOCK:
-        _COOKIE_JAR.update(url, response.headers)
+    async with cookie_jar_lock:
+        cookie_jar.update(url, response.headers)
 
     return response
 
@@ -376,6 +399,10 @@ async def send_with_redirects(
     write_timeout: float = 30.0,
     read_timeout: float = 30.0,
     pool_timeout: float = 5.0,
+    *,
+    pool: _ConnectionPool = _CONNECTION_POOL,
+    cookie_jar: CookieJar = _COOKIE_JAR,
+    cookie_jar_lock: asyncio.Lock = _COOKIE_JAR_LOCK,
 ) -> Response:
     current_request = request.copy()
     current_url = url
@@ -388,6 +415,9 @@ async def send_with_redirects(
             write_timeout=write_timeout,
             read_timeout=read_timeout,
             pool_timeout=pool_timeout,
+            pool=pool,
+            cookie_jar=cookie_jar,
+            cookie_jar_lock=cookie_jar_lock,
         )
 
         if response.status_code not in (301, 302, 303, 307, 308):
@@ -442,6 +472,10 @@ async def send(
     read_timeout: float = 30.0,
     pool_timeout: float = 5.0,
     backoff_factor: float = 0.5,
+    *,
+    pool: _ConnectionPool = _CONNECTION_POOL,
+    cookie_jar: CookieJar = _COOKIE_JAR,
+    cookie_jar_lock: asyncio.Lock = _COOKIE_JAR_LOCK,
 ) -> Response:
     if retries < 1:
         raise ValueError("retries must be >= 1")
@@ -464,6 +498,9 @@ async def send(
                 write_timeout=write_timeout,
                 read_timeout=read_timeout,
                 pool_timeout=pool_timeout,
+                pool=pool,
+                cookie_jar=cookie_jar,
+                cookie_jar_lock=cookie_jar_lock,
             )
         except (ConnectTimeout, ReadTimeout, WriteTimeout, PoolTimeout, NetworkError, TLSHandshakeError) as error:
             last_error = error
